@@ -1,0 +1,192 @@
+# HyperClix · Windows ARM64 (aarch64-pc-windows-msvc) 自动构建
+# 放置位置：仓库根目录 .github/workflows/build-windows-arm64.yml
+# 用法：GitHub 网页 → Actions → "Build Windows ARM64" → Run workflow
+# 产物：hyperclix-<版本>-windows-arm64.zip + SHA256SUMS.arm64
+#
+# 与上游 release.yml 的 windows job 相比，改动只有这些：
+#   1. 目标三元组换成 aarch64-pc-windows-msvc（x64 runner 交叉编译）
+#   2. MSVC 环境切到 arm64（Hostx64/arm64 交叉工具链）
+#   3. FFmpeg 换成 winarm64 的 LGPL shared 包
+#   4. 不打包 x64 专用的 hyperclix_shell.dll / .msix（COM 右键菜单扩展）
+name: Build Windows ARM64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WINDOWS_FFMPEG_VERSION: "n9.1"
+  WINDOWS_FFMPEG_ASSET: "ffmpeg-n9.1-latest-winarm64-lgpl-shared-9.1.zip"
+  CARGO_TARGET: "aarch64-pc-windows-msvc"
+
+jobs:
+  build-windows-arm64:
+    name: Windows ARM64 (MSVC / LGPL shared FFmpeg)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Configure MSVC ARM64 cross tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Ensure LLVM (libclang) and protoc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:LIBCLANG_PATH -or -not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) {
+            $llvmBin = 'C:\Program Files\LLVM\bin'
+            if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+              choco install llvm -y --no-progress
+            }
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          # protoc 官方只有 x64 版；runner 本身是 x64，编译期调用没问题，与目标架构无关
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
+
+      - name: Cache Windows ARM64 FFmpeg (LGPL shared)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg
+          key: win-arm64-ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-lgpl-shared-v1
+
+      - name: Download Windows ARM64 FFmpeg (LGPL shared)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$env:WINDOWS_FFMPEG_ASSET"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          Expand-Archive -Path $zip -DestinationPath $extract
+          $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+          if (-not $root) { throw "Extracted FFmpeg archive is empty" }
+          Move-Item -Path $root.FullName -Destination $dest
+          Remove-Item -Recurse -Force $extract, $zip
+
+      - name: Configure FFmpeg environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          if (-not (Test-Path (Join-Path $ffmpegDir 'include\libavcodec\avcodec.h'))) {
+            throw "FFmpeg headers missing under $ffmpegDir"
+          }
+          if (-not (Get-ChildItem -Path (Join-Path $ffmpegDir 'lib') -Filter 'avcodec*.lib' -ErrorAction SilentlyContinue)) {
+            throw "FFmpeg import libraries missing under $ffmpegDir\lib"
+          }
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $ffmpegDir 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-arm64-release
+
+      - name: Build release binary (arm64)
+        shell: pwsh
+        run: cargo build --locked --release -p hyperclix-app --target $env:CARGO_TARGET
+
+      - name: Package portable .zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rawVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '' }
+          if ([string]::IsNullOrWhiteSpace($rawVer)) {
+            $match = Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $match) { throw 'Failed to parse workspace version from Cargo.toml' }
+            $rawVer = $match.Matches[0].Groups[1].Value
+          }
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $stageName = "hyperclix-$rawVer-windows-arm64"
+          $stage = Join-Path 'dist' $stageName
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exePath = Join-Path $stage 'hyperclix.exe'
+          Copy-Item "target\$env:CARGO_TARGET\release\hyperclix-app.exe" -Destination $exePath
+
+          # 递归收集 exe 直接/间接依赖到的 FFmpeg DLL
+          $ffmpegBin = Join-Path $env:FFMPEG_DIR 'bin'
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $copiedDlls = [System.Collections.Generic.List[string]]::new()
+          $queue.Enqueue($exePath)
+          [void]$visited.Add((Split-Path -Leaf $exePath))
+          while ($queue.Count -gt 0) {
+            $current = $queue.Dequeue()
+            $out = & dumpbin.exe /nologo /dependents $current
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $current" }
+            foreach ($line in $out) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^[A-Za-z0-9._-]+\.dll$' -and -not $visited.Contains($trimmed)) {
+                $candidate = Join-Path $ffmpegBin $trimmed
+                if (Test-Path $candidate) {
+                  [void]$visited.Add($trimmed)
+                  $destDll = Join-Path $stage $trimmed
+                  Copy-Item $candidate -Destination $destDll
+                  $copiedDlls.Add($trimmed)
+                  $queue.Enqueue($destDll)
+                }
+              }
+            }
+          }
+          foreach ($prefix in @('avcodec-', 'avformat-', 'avutil-', 'swscale-', 'swresample-')) {
+            if (-not ($copiedDlls | Where-Object { $_ -like "$prefix*.dll" })) {
+              throw "Expected FFmpeg DLL matching $prefix*.dll was not bundled"
+            }
+          }
+          Write-Host "Bundled FFmpeg DLLs: $($copiedDlls -join ', ')"
+
+          Copy-Item 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
+          Copy-Item 'crates\hyperclix-core\vendor\kcp\LICENSE' -Destination (Join-Path $stage 'KCP-LICENSE.txt')
+          foreach ($lic in @('LICENSE.txt', 'LICENSE')) {
+            $src = Join-Path $env:FFMPEG_DIR $lic
+            if (Test-Path $src) {
+              Copy-Item $src -Destination (Join-Path $stage 'FFMPEG-LICENSE.txt')
+              break
+            }
+          }
+
+          @"
+          HyperClix $rawVer · Windows ARM64 (aarch64-pc-windows-msvc)
+          构建于 GitHub Actions，未做签名。
+
+          运行前提：
+            - Windows 11 ARM64（或带 ARM64 支持的 WoA 环境）
+            - 已安装 ARM64 版 Microsoft Visual C++ 运行库（vcruntime140.dll 的 arm64 版本）
+            - 无线网卡驱动需支持 Wi-Fi Direct (P2P)，否则投屏可用、文件互传会卡在链路升级
+
+          已知不包含：
+            - hyperclix_shell.dll / hyperclix_shell.msix（COM 右键菜单扩展，需单独按 arm64 编译）
+            - 投屏音频、虚拟摄像头（上游在 x86_64 上也仍是 WIP）
+          "@ | Out-File -FilePath (Join-Path $stage 'README-ARM64.txt') -Encoding utf8
+
+          $zipPath = Join-Path 'dist' "$stageName.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stage
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $stageName.zip" | Out-File -FilePath 'dist\SHA256SUMS.arm64' -Encoding ascii
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperclix-windows-arm64
+          path: dist/*
