@@ -102,15 +102,26 @@ jobs:
       - name: Build release binary (arm64)
         shell: pwsh
         env:
-          # ffmpeg-sys-next 的 build script 用 bindgen 递归解析 FFmpeg 头，在 Windows 上
-          # 会撞 build script 进程主线程默认 1MB 栈（STATUS_STACK_OVERFLOW）。
-          # RUSTFLAGS 不作用于 host 单元，必须显式给 host triple 配 rustflags。
+          # build script 的栈已经在 vendor 版 ffmpeg-sys-next 里用 64MB 线程解决，
+          # 这里给 build script 自己再留点余量
           RUST_MIN_STACK: "33554432"
         run: |
           $ErrorActionPreference = 'Stop'
+          # 关键坑：runner 的 PATH 里 Git for Windows 的 usr\bin\link.exe（coreutils 的 link）
+          # 会抢在 MSVC link.exe 前面，rustc 直接调用它就报 "/usr/bin/link: missing operand"。
+          # 必须显式指定链接器。
+          $vc = $env:VCToolsInstallDir
+          if ([string]::IsNullOrWhiteSpace($vc)) { throw 'VCToolsInstallDir 为空，msvc-dev-cmd 没生效' }
+          $linkArm = Join-Path $vc 'bin\Hostx64\arm64\link.exe'
+          $linkX64 = Join-Path $vc 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linkArm)) { throw "找不到 ARM64 link.exe：$linkArm" }
+          if (-not (Test-Path $linkX64)) { throw "找不到 x64 link.exe：$linkX64" }
+          Write-Host "ARM64 linker: $linkArm"
+          Write-Host "HOST  linker: $linkX64"
+          $env:CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER = $linkArm
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = $linkX64
           # 不再用 --locked：patch 了 ffmpeg-sys-next，Cargo.lock 需要按新来源重解析
-          cargo build --release -p hyperclix-app --target $env:CARGO_TARGET `
-            --config 'target.aarch64-pc-windows-msvc.rustflags=["-C","link-arg=/STACK:16777216"]'
+          cargo build --release -p hyperclix-app --target $env:CARGO_TARGET
 
       - name: Package portable .zip
         shell: pwsh
