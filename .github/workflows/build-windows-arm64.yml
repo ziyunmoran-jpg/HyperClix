@@ -108,8 +108,8 @@ jobs:
           RUST_MIN_STACK: "33554432"
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --locked --release -p hyperclix-app --target $env:CARGO_TARGET `
-            --config 'target.x86_64-pc-windows-msvc.rustflags=["-C","link-arg=/STACK:67108864"]' `
+          # 不再用 --locked：patch 了 ffmpeg-sys-next，Cargo.lock 需要按新来源重解析
+          cargo build --release -p hyperclix-app --target $env:CARGO_TARGET `
             --config 'target.aarch64-pc-windows-msvc.rustflags=["-C","link-arg=/STACK:16777216"]'
 
       - name: Package portable .zip

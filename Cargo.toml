@@ -6,6 +6,9 @@ members = [
     "crates/hyperclix-app",
 ]
 resolver = "3"
+# 本地打过补丁的 ffmpeg-sys-next（build script 换 64MB 栈线程），
+# 不能被当成 workspace 成员
+exclude = ["vendor/ffmpeg-sys-next"]
 
 [workspace.package]
 version = "2.0.1"
@@ -125,3 +128,8 @@ manual_let_else = "warn"
 redundant_clone = "warn"
 todo = "warn"
 unnested_or_patterns = "warn"
+
+# 本 fork 专用：ffmpeg-sys-next 的 build script 在 Windows 上会栈溢出，
+# 打上「大栈线程」补丁后再编译（见 vendor/ffmpeg-sys-next/build.rs）
+[patch.crates-io]
+ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }
