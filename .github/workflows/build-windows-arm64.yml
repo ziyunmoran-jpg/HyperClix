@@ -102,9 +102,11 @@ jobs:
       - name: Build release binary (arm64)
         shell: pwsh
         env:
-          # ffmpeg-sys 的 bindgen 在 Windows 上会撞主线程默认栈（cargo 报 "thread 'main' has overflowed its stack"），
-          # 把 exe 与 build script 的栈都抬到 16MB
+          # ffmpeg-sys 的 bindgen 在 Windows 上撞 build script 主线程 1MB 默认栈
+          # （cargo 报 STATUS_STACK_OVERFLOW / "thread 'main' has overflowed its stack"）。
+          # RUSTFLAGS 不会作用于 host 上的 build script，必须用 host triple 的那把开关。
           RUST_MIN_STACK: "16777216"
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C link-arg=/STACK:16777216"
           RUSTFLAGS: "-C link-arg=/STACK:16777216"
         run: cargo build --locked --release -p hyperclix-app --target $env:CARGO_TARGET
 
