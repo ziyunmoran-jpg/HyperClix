@@ -144,6 +144,21 @@ jobs:
 
           # 递归收集 exe 直接/间接依赖到的 FFmpeg DLL
           $ffmpegBin = Join-Path $env:FFMPEG_DIR 'bin'
+
+          # dumpbin 不在这一步的 PATH 上（msvc-dev-cmd 的 PATH 不跨步骤保留），自己找
+          $dumpbin = $null
+          foreach ($c in @(
+              (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\dumpbin.exe'),
+              (Join-Path $env:VCToolsInstallDir 'bin\Hostx64\arm64\dumpbin.exe')
+            )) {
+            if ($c -and (Test-Path $c)) { $dumpbin = $c; break }
+          }
+          if (-not $dumpbin) {
+            $dumpbin = (Get-ChildItem -Path 'C:\Program Files\Microsoft Visual Studio','C:\Program Files (x86)\Microsoft Visual Studio' `
+                -Recurse -Filter 'dumpbin.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if (-not $dumpbin) { throw '找不到 dumpbin.exe' }
+          Write-Host "dumpbin: $dumpbin"
           $queue = [System.Collections.Generic.Queue[string]]::new()
           $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           $copiedDlls = [System.Collections.Generic.List[string]]::new()
@@ -151,7 +166,7 @@ jobs:
           [void]$visited.Add((Split-Path -Leaf $exePath))
           while ($queue.Count -gt 0) {
             $current = $queue.Dequeue()
-            $out = & dumpbin.exe /nologo /dependents $current
+            $out = & $dumpbin /nologo /dependents $current
             if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $current" }
             foreach ($line in $out) {
               $trimmed = $line.Trim()
